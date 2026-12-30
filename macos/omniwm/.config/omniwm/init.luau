@@ -7,10 +7,12 @@ wm.keymap.set("Option+Return", wm.act.launch({
     "/Applications/Alacritty.app/Contents/MacOS/alacritty msg create-window 2>/dev/null || /usr/bin/open -n -a Alacritty",
 }), { label = "New Alacritty window" })
 
+-- Use `open -n --args --new-window` so Chromium hands off via the default
+-- profile's singleton socket instead of AppleScript targeting a headless Chrome.
 wm.keymap.set("Option+Shift+Return", wm.act.launch({
-    "/usr/bin/osascript",
-    "-e", 'tell application "Google Chrome" to make new window',
-    "-e", 'tell application "Google Chrome" to activate',
+    "/usr/bin/open",
+    "-n", "-a", "Google Chrome",
+    "--args", "--new-window",
 }), { label = "New Chrome window" })
 
 wm.keymap.set("Option+Quote", wm.act.launch({
