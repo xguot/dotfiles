@@ -1,0 +1,274 @@
+#!/bin/zsh
+
+emulate -LR zsh
+setopt pipefail
+umask 077
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/pixel"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    c_reset=$'\033[0m'
+    c_bold=$'\033[1m'
+    c_dim=$'\033[2m'
+    c_green=$'\033[32m'
+    c_yellow=$'\033[33m'
+else
+    c_reset='' c_bold='' c_dim='' c_green='' c_yellow=''
+fi
+
+if [[ -t 2 && -z "${NO_COLOR:-}" ]]; then
+    e_reset=$'\033[0m'
+    e_bold=$'\033[1m'
+    e_dim=$'\033[2m'
+    e_red=$'\033[31m'
+else
+    e_reset='' e_bold='' e_dim='' e_red=''
+fi
+
+short_path() {
+    local target=$1
+    print -r -- "${target/#$HOME/~}"
+}
+
+ui_row() {
+    local glyph_color=$1 glyph=$2 label=$3 summary=$4 meta=${5:-}
+    local padded
+    printf -v padded '%-15s' "$label"
+    if [[ -n "$meta" ]]; then
+        print -r -- "${glyph_color}${glyph}${c_reset} ${c_bold}${padded}${c_reset} ${summary} ${c_dim}· ${meta}${c_reset}"
+    else
+        print -r -- "${glyph_color}${glyph}${c_reset} ${c_bold}${padded}${c_reset} ${summary}"
+    fi
+}
+
+ui_idle() {
+    local label=$1 summary=$2
+    local padded
+    printf -v padded '%-15s' "$label"
+    print -r -- "${c_dim}○${c_reset} ${c_bold}${padded}${c_reset} ${c_dim}${summary}${c_reset}"
+}
+
+ui_err() {
+    local label=$1 summary=$2 detail=${3:-}
+    local padded
+    printf -v padded '%-15s' "$label"
+    print -u2 -r -- "${e_red}✗${e_reset} ${e_bold}${padded}${e_reset} ${summary}"
+    if [[ -n "$detail" ]]; then
+        print -u2 -r -- "  ${e_dim}${detail}${e_reset}"
+    fi
+}
+
+usage() {
+    print -r -- "${c_bold}pixel${c_reset} ${c_dim}— USB screen mirror and desktop session manager${c_reset}"
+    print -r -- ""
+    print -r -- "${c_bold}Usage${c_reset}"
+    print -r -- "  pixel [mirror|desktop] [scrcpy options]"
+    print -r -- "  pixel stop [mirror|desktop]"
+    print -r -- "  pixel status"
+    print -r -- ""
+    print -r -- "${c_bold}Commands${c_reset}"
+    print -r -- "  mirror   Mirror the connected Pixel display over USB (default)"
+    print -r -- "  desktop  Launch a resizable 1920x1080 Android desktop display"
+    print -r -- "  stop     Stop session(s) and restore the phone display"
+    print -r -- "  status   Show active session state"
+}
+
+matches_session_process() {
+    local pid=$1 session=$2 process_name process_args
+    [[ "$pid" == <-> ]] || return 1
+    process_name=$(ps -p "$pid" -o comm= 2>/dev/null) || return 1
+    [[ "${process_name:t}" == scrcpy ]] || return 1
+    process_args=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
+    [[ " $process_args " == *" --window-title=pixel-$session "* ]]
+}
+
+# Resolve live session PID from state file or matching user process.
+session_pid() {
+    local session=$1 pid candidate
+    if [[ -f "$state_dir/$session.pid" ]]; then
+        IFS= read -r pid < "$state_dir/$session.pid" || pid=''
+        if matches_session_process "$pid" "$session"; then
+            print -r -- "$pid"
+            return 0
+        fi
+    fi
+    if (( $+commands[pgrep] )); then
+        for candidate in ${(f)"$(pgrep -u "$UID" -f -- "--window-title=pixel-$session" 2>/dev/null)"}; do
+            if matches_session_process "$candidate" "$session"; then
+                print -r -- "$candidate"
+                return 0
+            fi
+        done
+    fi
+    return 1
+}
+
+stop_one() {
+    local session=$1 pid i
+    if ! pid=$(session_pid "$session"); then
+        rm -f -- "$state_dir/$session.pid"
+        return 1
+    fi
+    if ! kill -TERM "$pid" 2>/dev/null; then
+        ui_err "pixel $session" "failed to stop" "pid $pid"
+        return 2
+    fi
+    for (( i = 0; i < 50; i++ )); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+        sleep 0.05
+    fi
+    rm -f -- "$state_dir/$session.pid"
+    ui_row "$c_green" "✓" "pixel $session" "stopped" "pid $pid"
+    return 0
+}
+
+extract_failure_reason() {
+    local log_file=$1 line reason=''
+    [[ -r "$log_file" ]] || return 0
+    while IFS= read -r line; do
+        if [[ "$line" == ERROR:* ]]; then
+            reason=${line#ERROR: }
+        fi
+    done < "$log_file"
+    print -r -- "$reason"
+}
+
+restore_screen() {
+    local adb_cmd=${ADB:-adb} reason
+    if ! command -v "$adb_cmd" >/dev/null 2>&1; then
+        ui_err "pixel screen" "cannot restore display" "adb is not installed or not on PATH"
+        return 1
+    fi
+    if ! reason=$("$adb_cmd" -d shell 'input keyevent KEYCODE_WAKEUP && cmd display power-reset 0' 2>&1); then
+        ui_err "pixel screen" "failed to restore display" "$reason"
+        return 1
+    fi
+    ui_row "$c_green" "✓" "pixel screen" "restored"
+}
+
+mode=${1:-mirror}
+case "$mode" in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    mirror|desktop|stop|status)
+        (( $# )) && shift
+        ;;
+    -*)
+        mode=mirror
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac
+
+mkdir -p -- "$state_dir" || exit 1
+
+if [[ "$mode" == status ]]; then
+    if (( $# )); then usage >&2; exit 2; fi
+    for session in desktop mirror; do
+        if pid=$(session_pid "$session"); then
+            ui_row "$c_green" "●" "pixel $session" "running" "pid $pid"
+        else
+            rm -f -- "$state_dir/$session.pid"
+            ui_idle "pixel $session" "stopped"
+        fi
+    done
+    exit 0
+fi
+
+if [[ "$mode" == stop ]]; then
+    target=${1:-all}
+    if (( $# > 1 )); then usage >&2; exit 2; fi
+    case "$target" in
+        all) targets=(desktop mirror) ;;
+        mirror|desktop) targets=("$target") ;;
+        *) usage >&2; exit 2 ;;
+    esac
+
+    stopped_count=0
+    result=0
+    for session in "${targets[@]}"; do
+        stop_one "$session"
+        rc=$?
+        if (( rc == 0 )); then
+            (( stopped_count++ ))
+        elif (( rc == 2 )); then
+            result=1
+        fi
+    done
+
+    if (( stopped_count == 0 && result == 0 )); then
+        if [[ "$target" == all ]]; then
+            ui_idle "pixel" "no active sessions"
+        else
+            ui_idle "pixel $target" "not running"
+        fi
+    fi
+    # Recover the display even when the mirror window has already closed.
+    if (( result == 0 )) && ! session_pid mirror >/dev/null && ! session_pid desktop >/dev/null; then
+        restore_screen || result=1
+    fi
+    exit "$result"
+fi
+
+if pid=$(session_pid "$mode"); then
+    ui_row "$c_green" "●" "pixel $mode" "already running" "pid $pid"
+    exit 0
+fi
+
+if ! (( $+commands[scrcpy] )); then
+    ui_err "pixel $mode" "scrcpy is not installed" "install scrcpy and ensure it is on PATH"
+    exit 127
+fi
+
+scrcpy_args=(
+    --select-usb
+    --turn-screen-off
+    --stay-awake
+    --keyboard=uhid
+    --no-audio
+    "--window-title=pixel-$mode"
+)
+mode_detail="usb"
+if [[ "$mode" == desktop ]]; then
+    # Use Android 17+ flexible virtual display sizing.
+    scrcpy_args+=(
+        --new-display=1920x1080/240
+        --vd-desktop-mode
+        --flex-display
+        --display-ime-policy=hide
+        --no-vd-destroy-content
+    )
+    mode_detail="1920x1080"
+fi
+
+log_file="$state_dir/$mode.log"
+nohup scrcpy "${scrcpy_args[@]}" "$@" < /dev/null > "$log_file" 2>&1 &!
+pid=$!
+print -r -- "$pid" > "$state_dir/$mode.pid"
+
+for (( i = 0; i < 16; i++ )); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f -- "$state_dir/$mode.pid"
+        reason=$(extract_failure_reason "$log_file")
+        if [[ -n "$reason" ]]; then
+            ui_err "pixel $mode" "failed to start" "$reason · $(short_path "$log_file")"
+        else
+            ui_err "pixel $mode" "failed to start" "see $(short_path "$log_file")"
+        fi
+        exit 1
+    fi
+    if [[ -r "$log_file" ]] && grep -qE 'INFO: (Renderer|ADB device found):' "$log_file" 2>/dev/null; then
+        break
+    fi
+    sleep 0.05
+done
+
+ui_row "$c_green" "✓" "pixel $mode" "started" "$mode_detail · pid $pid · $(short_path "$log_file")"

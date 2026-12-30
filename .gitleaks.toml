@@ -1,0 +1,30 @@
+title = "Dotfiles privacy and secret rules"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "contact-address"
+description = "Keep personal contact addresses in device-local settings"
+regex = '''[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'''
+[[rules.allowlists]]
+paths = ['''shared/vim/\.vim/pack/''']
+
+[[rules]]
+id = "institutional-domain"
+description = "Keep university and institutional hostnames out of public configuration"
+regex = '''(?i)\b([A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\.edu\b'''
+[[rules.allowlists]]
+paths = ['''shared/vim/\.vim/pack/''']
+
+[[rules]]
+id = "personal-home-path"
+description = "Keep device usernames out of public configuration"
+regex = '''/(Users|home)/[A-Za-z0-9_.-]+'''
+[[rules.allowlists]]
+paths = ['''shared/vim/\.vim/pack/''']
+
+[[rules]]
+id = "ai-or-service-api-key"
+description = "Block AI and service API keys or certificate pins"
+regex = '''\b(sk-(ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|hf_[A-Za-z0-9]{20,}|pin-sha256:[A-Za-z0-9+/=]{20,})'''

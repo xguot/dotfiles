@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_dir="$(cd "$(dirname "$0")" && pwd)"
+profile="${1:-}"
+dry_run=0
+
+case "$profile" in
+    macos|android) ;;
+    *) printf 'Usage: ./install macos|android [--dry-run]\n' >&2; exit 2 ;;
+esac
+
+if (( $# > 2 )) || [[ "${2:-}" != '' && "${2:-}" != --dry-run ]]; then
+    printf 'Usage: ./install macos|android [--dry-run]\n' >&2; exit 2
+fi
+[[ "${2:-}" == --dry-run ]] && dry_run=1
+
+command -v stow >/dev/null || { printf 'Install GNU Stow first.\n' >&2; exit 1; }
+
+"$repo_dir/scripts/check"
+
+shared_packages=(doom vim git tmux)
+if [[ "$profile" == macos ]]; then
+    profile_packages=(zsh alacritty omniwm bin)
+else
+    profile_packages=(bash dwm desktop termux)
+fi
+
+base_args=(--no-folding --target="$HOME" --restow)
+
+run_sim() {
+    local err
+    if ! err="$(stow "$@" --simulate 2>&1)"; then
+        printf '%s\n' "$err" >&2
+        return 1
+    fi
+}
+
+# Preflight all groups before changing any links.
+run_sim --dir="$repo_dir/shared" "${base_args[@]}" "${shared_packages[@]}"
+run_sim --dir="$repo_dir/$profile" "${base_args[@]}" "${profile_packages[@]}"
+
+if (( dry_run )); then
+    printf '✓ install %s (dry-run) · shared (%s) + %s (%s)\n' \
+        "$profile" "${shared_packages[*]}" "$profile" "${profile_packages[*]}"
+    exit 0
+fi
+
+stow --dir="$repo_dir/shared" "${base_args[@]}" "${shared_packages[@]}"
+stow --dir="$repo_dir/$profile" "${base_args[@]}" "${profile_packages[@]}"
+
+if [[ -d "$repo_dir/.git" ]]; then
+    git -C "$repo_dir" config --local core.hooksPath .githooks
+fi
+
+printf '✓ installed %s profile · shared (%s) + %s (%s)\n' \
+    "$profile" "${shared_packages[*]}" "$profile" "${profile_packages[*]}"

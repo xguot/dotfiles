@@ -1,0 +1,66 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -euo pipefail
+export DISPLAY=:1
+export PATH="$HOME/.local/bin:$PATH"
+session_dir="$HOME/.local/state/pixel-desktop"
+mkdir -p "$session_dir"
+alive() {
+    local file="$1" pid
+    [[ -f "$file" ]] || return 1
+    read -r pid < "$file"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+}
+case "${1:-start}" in
+    start)
+        if alive "$session_dir/session.pid"; then
+            am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || true
+            printf 'Desktop is already running.\n'
+            exit 0
+        fi
+        if xrandr --current >/dev/null 2>&1; then
+            printf 'Display :1 is already in use; leaving it unchanged.\n' >&2
+            exit 1
+        fi
+        nohup termux-x11 :1 -nolisten tcp -dpi 96 >"$session_dir/x11.log" 2>&1 </dev/null &
+        printf '%s\n' "$!" > "$session_dir/x11.pid"
+        ready=false
+        for ((i=0; i<50; i++)); do
+            if xrandr --current >/dev/null 2>&1; then ready=true; break; fi
+            sleep 0.2
+        done
+        if [[ "$ready" != true ]]; then
+            printf 'X11 failed to start. See %s/x11.log\n' "$session_dir" >&2
+            exit 1
+        fi
+        nohup setsid "$HOME/.local/bin/pixel-desktop-session" >"$session_dir/session.log" 2>&1 </dev/null &
+        printf '%s\n' "$!" > "$session_dir/session.pid"
+        am start --user 0 -n com.termux.x11/com.termux.x11.MainActivity >/dev/null 2>&1 || true
+        printf 'Desktop started.\n'
+        ;;
+    stop)
+        if alive "$session_dir/session.pid"; then
+            read -r pid < "$session_dir/session.pid"
+            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        fi
+        if alive "$session_dir/x11.pid"; then
+            read -r pid < "$session_dir/x11.pid"
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+        for ((i=0; i<30; i++)); do
+            if ! xrandr --current >/dev/null 2>&1; then break; fi
+            sleep 0.1
+        done
+        rm -f "$session_dir/session.pid" "$session_dir/x11.pid"
+        am broadcast -a com.termux.x11.ACTION_STOP -p com.termux.x11 >/dev/null 2>&1 || true
+        printf 'Desktop stopped.\n'
+        ;;
+    status)
+        if alive "$session_dir/session.pid" && xrandr --current >/dev/null 2>&1; then
+            printf 'Desktop is running on display :1.\n'
+        else
+            printf 'Desktop is stopped.\n'
+            exit 1
+        fi
+        ;;
+    *) printf 'Usage: desktop [start|stop|status]\n' >&2; exit 2 ;;
+esac

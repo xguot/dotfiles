@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Verify repository files and Git metadata contain no secrets or personal contact data."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser()
+parser.add_argument('--staged', action='store_true')
+parser.add_argument('--history', action='store_true')
+args = parser.parse_args()
+
+findings = []
+public_vendor = ('shared/vim/.vim/pack/',)
+private_paths = {
+    'macos/omniwm/.config/omniwm/settings.toml',
+    'macos/omniwm/.config/omniwm/settings.luau',
+}
+forbidden_dirs = {
+    '.backups', '__pycache__', '.private',
+    '.ssh', '.gnupg', '.cert', 'dotfiles-private',
+}
+forbidden_files = {
+    '.netrc', '.authinfo', '.authinfo.gpg', 'credentials.json',
+    '.bash_history', '.zsh_history', '.zhistory', '.viminfo',
+    '.python_history', '.lesshst', 'Cookies', 'Login Data',
+    'tokens.json', 'overrides.env', '.mbsyncrc',
+}
+forbidden_suffixes = (
+    '.p12', '.pfx', '.pem', '.key', '.kdbx',
+    '.log', '.bak', '.swp', '.swo',
+)
+patterns = {
+    'contact address': re.compile(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}'),
+    'institutional domain': re.compile(r'\b(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+\.edu\b', re.IGNORECASE),
+    'absolute personal home path': re.compile(r'/(?:Users|home)/[A-Za-z0-9_.-]+'),
+    'private key material': re.compile(
+        r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----|AGE-SECRET-KEY-1[A-Z0-9]{20,}'
+    ),
+    'API key or token': re.compile(
+        r'\b(?:'
+        r'sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}'
+        r'|AIza[0-9A-Za-z_-]{30,}'
+        r'|gh[pousr]_[A-Za-z0-9]{20,}'
+        r'|github_pat_[A-Za-z0-9_]{20,}'
+        r'|hf_[A-Za-z0-9]{20,}'
+        r'|xox[baprs]-[A-Za-z0-9-]{10,}'
+        r'|glpat-[A-Za-z0-9_-]{20,}'
+        r'|npm_[A-Za-z0-9]{20,}'
+        r'|pypi-[A-Za-z0-9_-]{20,}'
+        r'|pin-sha256:[A-Za-z0-9+/=]{20,}'
+        r')'
+        r'|(?i:\b[A-Z][A-Z0-9_]*_(?:API_KEY|ACCESS_KEY|PRIVATE_KEY|TOKEN|SECRET|PASSWORD)'
+        r'\s*[:=]\s*[\'"]?[A-Za-z0-9_./+-]{12,})'
+    ),
+    'inline Git identity': re.compile(r'(?ms)^\[user\]\s*\n(?:[^\[]*?)(?:name|email)\s*='),
+    'device display identifier': re.compile(r'\b(?:monitorDisplayUUID|displayUUID)\s*=\s*[\'"][^\'"]+[\'"]'),
+}
+
+
+def check_symlink(path, target):
+    name = path.replace(os.sep, '/')
+    if name.startswith(public_vendor):
+        return
+    if (patterns['absolute personal home path'].search(target)
+            or any(part in forbidden_dirs for part in Path(target).parts)
+            or target.startswith('/')):
+        findings.append((name, 0, 'non-portable or private symlink target'))
+
+
+def check(path, data):
+    name = path.replace(os.sep, '/')
+    if name.startswith(public_vendor):
+        return
+    parts = Path(name).parts
+    leaf = Path(name).name
+    if (name in private_paths
+            or any(p in forbidden_dirs for p in parts)
+            or leaf.startswith('.env')
+            or '.before-' in leaf
+            or leaf.endswith(forbidden_suffixes)
+            or leaf.endswith('~')
+            or (leaf.startswith('#') and leaf.endswith('#'))
+            or leaf in forbidden_files):
+        findings.append((name, 0, 'private or generated file'))
+    text = data.decode('utf-8', errors='replace')
+    for label, pattern in patterns.items():
+        for match in pattern.finditer(text):
+            findings.append((name, text.count('\n', 0, match.start()) + 1, label))
+
+
+for directory, dirs, files in os.walk(root, followlinks=False):
+    dirs[:] = [d for d in dirs if d != '.git']
+    for d in list(dirs):
+        subdir = Path(directory) / d
+        if subdir.is_symlink():
+            rel = str(subdir.relative_to(root))
+            check_symlink(rel, os.readlink(subdir))
+            dirs.remove(d)
+    for leaf in files:
+        if leaf == '.git':
+            continue
+        file = Path(directory) / leaf
+        rel = str(file.relative_to(root))
+        if file.is_symlink():
+            check_symlink(rel, os.readlink(file))
+            continue
+        check(rel, file.read_bytes())
+
+if args.staged:
+    entries = subprocess.check_output(['git', '-C', str(root), 'ls-files', '--stage', '-z'])
+    for entry in entries.split(b'\0'):
+        if not entry:
+            continue
+        metadata, raw_name = entry.split(b'\t', 1)
+        mode, oid, stage = metadata.split()
+        if mode == b'160000' or stage != b'0':
+            continue
+        data = subprocess.check_output(['git', '-C', str(root), 'cat-file', 'blob', oid])
+        name = raw_name.decode('utf-8', errors='replace')
+        if mode == b'120000':
+            check_symlink(name, data.decode('utf-8', errors='replace'))
+        else:
+            check(name, data)
+if args.history:
+    log = subprocess.run(
+        ['git', '-C', str(root), 'log', '--all', '--format=%H'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    for commit in log.stdout.splitlines():
+        tree = subprocess.check_output(
+            ['git', '-C', str(root), 'ls-tree', '-r', '-z', commit]
+        )
+        for item in tree.split(b'\0'):
+            if not item:
+                continue
+            meta, raw_name = item.split(b'\t', 1)
+            mode, obj_type, oid = meta.split()
+            if mode == b'160000' or obj_type != b'blob':
+                continue
+            data = subprocess.check_output(['git', '-C', str(root), 'cat-file', 'blob', oid])
+            name = raw_name.decode('utf-8', errors='replace')
+            if mode == b'120000':
+                check_symlink(name, data.decode('utf-8', errors='replace'))
+            else:
+                check(name, data)
+
+for name, line, label in sorted(set(findings)):
+    print(f'{name}:{line}: {label}', file=sys.stderr)
+if findings:
+    sys.exit(1)
+
+if not shutil.which('gitleaks'):
+    sys.exit('Install Gitleaks to complete the secret check; the check fails closed without it.')
+common = ['--config', '.gitleaks.toml', '--no-banner', '--redact=100', '--log-level', 'error']
+
+
+def run_gitleaks(*cmd_args):
+    res = subprocess.run(['gitleaks', *cmd_args, *common], cwd=str(root))
+    if res.returncode != 0:
+        print('Gitleaks detected potential secret or private data (redacted).', file=sys.stderr)
+        sys.exit(res.returncode)
+
+
+run_gitleaks('dir', '.')
+if args.staged:
+    run_gitleaks('git', '.', '--pre-commit', '--staged')
+if args.history and subprocess.run(
+    ['git', '-C', str(root), 'rev-parse', '--verify', 'HEAD'],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+).returncode == 0:
+    run_gitleaks('git', '.', '--log-opts=--all')
+print('Privacy and secret checks passed.')

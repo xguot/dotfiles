@@ -1,0 +1,32 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -eu
+export DISPLAY=:1
+export PATH="$HOME/.local/bin:$PATH"
+session_dir="$HOME/.local/state/pixel-desktop"
+mkdir -p "$session_dir"
+children=()
+cleanup() {
+    trap - EXIT INT TERM
+    for child in "${children[@]}"; do kill "$child" 2>/dev/null || true; done
+    if [[ -f "$session_dir/x11.pid" ]]; then
+        read -r server_pid < "$session_dir/x11.pid"
+        kill "$server_pid" 2>/dev/null || true
+    fi
+    rm -f "$session_dir/session.pid" "$session_dir/x11.pid"
+    am broadcast -a com.termux.x11.ACTION_STOP -p com.termux.x11 >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+xsetroot -solid '#181818'
+printf 'Xft.dpi: 144\n' | xrdb -merge
+(
+    while :; do
+        xsetroot -name "$(date '+%a %H:%M')" || break
+        sleep 30
+    done
+) &
+children+=("$!")
+dwm &
+wm_pid=$!
+children+=("$wm_pid")
+wait "$wm_pid" || true

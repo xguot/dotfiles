@@ -1,0 +1,22 @@
+[core]
+editor = vim
+excludesfile = ~/.config/git/ignore
+
+[color]
+ui = auto
+
+[init]
+defaultbranch = main
+
+[pull]
+rebase = true
+
+[push]
+default = simple
+autosetupremote = true
+
+[fetch]
+prune = true
+
+[include]
+path = ~/.config/dotfiles-private/git.conf

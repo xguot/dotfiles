@@ -1,0 +1,9 @@
+[submodule "shared/vim/.vim/pack/plugins/start/fzf"]
+	path = shared/vim/.vim/pack/plugins/start/fzf
+	url = https://github.com/junegunn/fzf.git
+[submodule "shared/vim/.vim/pack/plugins/start/fzf.vim"]
+	path = shared/vim/.vim/pack/plugins/start/fzf.vim
+	url = https://github.com/junegunn/fzf.vim.git
+[submodule "shared/vim/.vim/pack/plugins/start/vim-fugitive"]
+	path = shared/vim/.vim/pack/plugins/start/vim-fugitive
+	url = https://github.com/tpope/vim-fugitive.git

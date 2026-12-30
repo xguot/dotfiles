@@ -1,0 +1,7 @@
+#+title: dotfiles
+
+Yak shaving, neatly kept.
+
+#+begin_src sh
+./install <profile>
+#+end_src
