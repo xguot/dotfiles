@@ -7,12 +7,65 @@ wm.keymap.set("Option+Return", wm.act.launch({
     "/Applications/Alacritty.app/Contents/MacOS/alacritty msg create-window 2>/dev/null || /usr/bin/open -n -a Alacritty",
 }), { label = "New Alacritty window" })
 
--- Use `open -n --args --new-window` so Chromium hands off via the default
--- profile's singleton socket instead of AppleScript targeting a headless Chrome.
+-- Target the foreground (Regular) Chrome process directly by PID so AppleEvents
+-- never hit a BackgroundOnly headless Chrome, and avoid `open -n --args --new-window`
+-- which triggers the profile picker when multiple profiles exist.
 wm.keymap.set("Option+Shift+Return", wm.act.launch({
-    "/usr/bin/open",
-    "-n", "-a", "Google Chrome",
-    "--args", "--new-window",
+    "/usr/bin/osascript",
+    "-l", "JavaScript",
+    "-e", [[
+ObjC.import("AppKit");
+function fourCC(s) {
+    return (s.charCodeAt(0) << 24) | (s.charCodeAt(1) << 16) | (s.charCodeAt(2) << 8) | s.charCodeAt(3);
+}
+function sendAE(pid, cls, id, params) {
+    const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(pid);
+    const ae = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(
+        fourCC(cls), fourCC(id), target, -1, 0
+    );
+    for (const [k, v] of params) {
+        ae.setParamDescriptorForKeyword(v, fourCC(k));
+    }
+    return ae.sendEventWithOptionsTimeoutError(3, 5.0, null);
+}
+function launchFreshChrome() {
+    const task = $.NSTask.alloc.init;
+    task.executableURL = $.NSURL.fileURLWithPath("/usr/bin/open");
+    task.arguments = ["-n", "-a", "Google Chrome"];
+    if (task.launchAndReturnError(null)) {
+        task.waitUntilExit;
+    }
+}
+const apps = $.NSRunningApplication.runningApplicationsWithBundleIdentifier("com.google.Chrome");
+let gui = null;
+for (let i = 0; i < apps.count; i++) {
+    const app = apps.objectAtIndex(i);
+    if (Number(app.activationPolicy) === 0 && !app.terminated) {
+        if (!gui || app.active) gui = app;
+    }
+}
+if (gui) {
+    const pid = gui.processIdentifier;
+    const reply = sendAE(pid, "core", "crel", [
+        ["kocl", $.NSAppleEventDescriptor.descriptorWithTypeCode(fourCC("cwin"))],
+    ]);
+    if (!reply || reply.isNil()) {
+        throw new Error("Chrome make-new-window AppleEvent returned no reply");
+    }
+    const err = reply.descriptorForKeyword(fourCC("errn"));
+    if (err && !err.isNil()) {
+        if (Number(err.int32Value) === -600) {
+            launchFreshChrome();
+        } else {
+            throw new Error("Chrome make-new-window AppleEvent failed: " + err.int32Value);
+        }
+    } else {
+        sendAE(pid, "misc", "actv", []);
+    }
+} else {
+    launchFreshChrome();
+}
+]],
 }), { label = "New Chrome window" })
 
 wm.keymap.set("Option+Quote", wm.act.launch({
